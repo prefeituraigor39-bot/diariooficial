@@ -1,0 +1,897 @@
+"""
+Diário Oficial AMM-MG — Buscador
+Arquivo único: abre servidor local e lança navegador automaticamente.
+
+Execução:
+  Windows:  duplo-clique em DiarioOficial.pyw  (sem janela de terminal)
+  Linux/Mac: python3 DiarioOficial.pyw
+
+Dependências:
+  pip install requests beautifulsoup4
+"""
+
+import sys, os, json, time, threading, webbrowser, socket
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+from datetime import datetime
+
+try:
+    import requests
+    from bs4 import BeautifulSoup
+    DEPS_OK = True
+    DEPS_ERR = ""
+except ImportError as e:
+    DEPS_OK = False
+    DEPS_ERR = str(e)
+
+# ─────────────────────────────────────────────────────────────
+#  Configurações fixas do portal
+# ─────────────────────────────────────────────────────────────
+BASE_URL   = "https://www.diariomunicipal.com.br/amm-mg"
+SEARCH_URL = f"{BASE_URL}/pesquisar"
+ENTIDADE   = "760"   # Prefeitura de Divinópolis
+ORGAO      = "1379"
+
+SESSION: requests.Session | None = None
+
+def make_session():
+    global SESSION
+    SESSION = requests.Session()
+    SESSION.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "pt-BR,pt;q=0.9",
+        "Referer": SEARCH_URL,
+    })
+
+def get_token() -> str:
+    resp = SESSION.get(SEARCH_URL, timeout=15)
+    soup = BeautifulSoup(resp.text, "html.parser")
+    inp  = soup.find("input", {"name": "busca_avancada[_token]"})
+    return inp["value"] if inp else ""
+
+def buscar_palavra(palavra: str, data_inicio: str, data_fim: str, token: str) -> list:
+    params = {
+        "busca_avancada[entidadeUsuaria]": ENTIDADE,
+        "busca_avancada[nome_orgao]":      ORGAO,
+        "busca_avancada[texto]":           palavra,
+        "busca_avancada[dataInicio]":      data_inicio,
+        "busca_avancada[dataFim]":         data_fim,
+        "busca_avancada[_token]":          token,
+    }
+    resp = SESSION.get(SEARCH_URL, params=params, timeout=20)
+    soup = BeautifulSoup(resp.text, "html.parser")
+    linhas = soup.select("#datatable tbody tr")
+    out = []
+    for linha in linhas:
+        links = linha.find_all("a")
+        if len(links) < 2:
+            continue
+        href = links[0].get("href", "")
+        if "/amm-mg/" not in href:
+            continue
+        id_mat = href.split("/")[-1]
+        if not id_mat or id_mat.lower() == "enviar":
+            continue
+        titulo = links[1].text.strip()
+        link   = f"https://www.diariomunicipal.com.br/amm-mg/load/{id_mat}"
+        out.append({"busca": palavra, "titulo": titulo, "codigo": id_mat, "link": link})
+    return out
+
+# ─────────────────────────────────────────────────────────────
+#  HTML da interface
+# ─────────────────────────────────────────────────────────────
+HTML = r"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Diário Oficial — AMM-MG</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg:       #0a0c10;
+    --surface:  #111318;
+    --border:   #1e2128;
+    --accent:   #00d4a0;
+    --accent2:  #0080ff;
+    --danger:   #ff4560;
+    --text:     #e8eaf0;
+    --muted:    #6b7280;
+    --row-even: #0f1117;
+    --row-odd:  #111318;
+    --row-hover:#162230;
+    --radius:   10px;
+    --font-ui:  'Syne', sans-serif;
+    --font-mono:'JetBrains Mono', monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-ui);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow-x: hidden;
+  }
+
+  /* ── NOISE OVERLAY ── */
+  body::before {
+    content: '';
+    position: fixed; inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  /* ── HEADER ── */
+  header {
+    position: relative;
+    padding: 28px 40px 24px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    background: linear-gradient(135deg, #0a0c10 60%, #091a14 100%);
+  }
+
+  .logo-mark {
+    width: 44px; height: 44px;
+    background: var(--accent);
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    font-size: 22px;
+    flex-shrink: 0;
+    box-shadow: 0 0 24px rgba(0,212,160,.35);
+  }
+
+  .header-text h1 {
+    font-size: 1.25rem;
+    font-weight: 800;
+    letter-spacing: -.5px;
+    line-height: 1.1;
+  }
+  .header-text span {
+    font-size: .78rem;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    letter-spacing: .5px;
+  }
+
+  .badge {
+    margin-left: auto;
+    background: rgba(0,212,160,.1);
+    border: 1px solid rgba(0,212,160,.25);
+    color: var(--accent);
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: .72rem;
+    font-family: var(--font-mono);
+    letter-spacing: 1px;
+  }
+
+  /* ── MAIN LAYOUT ── */
+  main {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: 320px 1fr;
+    gap: 0;
+    flex: 1;
+    min-height: 0;
+  }
+
+  /* ── SIDEBAR ── */
+  aside {
+    border-right: 1px solid var(--border);
+    padding: 28px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    background: var(--surface);
+  }
+
+  .section-label {
+    font-size: .65rem;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    margin-bottom: 8px;
+  }
+
+  textarea, input[type="text"] {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: .82rem;
+    padding: 10px 12px;
+    resize: vertical;
+    outline: none;
+    transition: border-color .2s, box-shadow .2s;
+  }
+  textarea:focus, input[type="text"]:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(0,212,160,.12);
+  }
+  textarea { min-height: 110px; }
+
+  .date-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .date-row label {
+    display: block;
+    font-size: .7rem;
+    color: var(--muted);
+    margin-bottom: 5px;
+    font-family: var(--font-mono);
+    letter-spacing: .5px;
+  }
+
+  .btn-buscar {
+    width: 100%;
+    padding: 13px;
+    background: var(--accent);
+    color: #050e09;
+    border: none;
+    border-radius: var(--radius);
+    font-family: var(--font-ui);
+    font-size: .9rem;
+    font-weight: 700;
+    letter-spacing: .5px;
+    cursor: pointer;
+    transition: transform .15s, box-shadow .15s, opacity .15s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+  .btn-buscar:hover:not(:disabled) {
+    transform: translateY(-2px);
+    box-shadow: 0 8px 24px rgba(0,212,160,.3);
+  }
+  .btn-buscar:active:not(:disabled) { transform: translateY(0); }
+  .btn-buscar:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* ── STATUS BAR ── */
+  .status-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 14px;
+    font-family: var(--font-mono);
+    font-size: .75rem;
+    color: var(--muted);
+    min-height: 42px;
+  }
+
+  .spinner {
+    width: 14px; height: 14px;
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin .7s linear infinite;
+    flex-shrink: 0;
+    display: none;
+  }
+  .spinner.active { display: block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ── RESULTS AREA ── */
+  section.results {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .results-header {
+    padding: 18px 28px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--surface);
+  }
+  .results-header h2 {
+    font-size: .85rem;
+    font-weight: 700;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+  }
+  .count-badge {
+    background: rgba(0,128,255,.15);
+    border: 1px solid rgba(0,128,255,.3);
+    color: var(--accent2);
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: .72rem;
+    font-family: var(--font-mono);
+  }
+
+  .btn-limpar {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    padding: 4px 12px;
+    border-radius: 6px;
+    font-size: .72rem;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: border-color .15s, color .15s;
+  }
+  .btn-limpar:hover { border-color: var(--danger); color: var(--danger); }
+
+  /* ── TABLE ── */
+  .table-wrap {
+    flex: 1;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: .82rem;
+  }
+
+  thead th {
+    position: sticky;
+    top: 0;
+    background: #0d0f14;
+    padding: 12px 16px;
+    text-align: left;
+    font-size: .65rem;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    border-bottom: 1px solid var(--border);
+    z-index: 10;
+  }
+
+  tbody tr {
+    border-bottom: 1px solid rgba(30,33,40,.6);
+    cursor: pointer;
+    transition: background .12s;
+  }
+  tbody tr:nth-child(even) { background: var(--row-even); }
+  tbody tr:nth-child(odd)  { background: var(--row-odd);  }
+  tbody tr:hover { background: var(--row-hover); }
+
+  td {
+    padding: 11px 16px;
+    vertical-align: middle;
+  }
+
+  .tag-busca {
+    display: inline-block;
+    background: rgba(0,128,255,.12);
+    border: 1px solid rgba(0,128,255,.25);
+    color: #60a5fa;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: .72rem;
+    white-space: nowrap;
+  }
+
+  .td-titulo { max-width: 340px; }
+  .td-titulo span {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 1.4;
+  }
+
+  .tag-codigo {
+    font-family: var(--font-mono);
+    font-size: .75rem;
+    color: var(--accent);
+    background: rgba(0,212,160,.08);
+    border: 1px solid rgba(0,212,160,.2);
+    padding: 3px 8px;
+    border-radius: 4px;
+    letter-spacing: .5px;
+  }
+
+  .btn-abrir {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: .72rem;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: border-color .15s, color .15s, background .15s;
+    white-space: nowrap;
+  }
+  .btn-abrir:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(0,212,160,.08);
+  }
+
+  /* ── EMPTY STATE ── */
+  .empty-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    color: var(--muted);
+    padding: 60px;
+    text-align: center;
+  }
+  .empty-state .icon { font-size: 3rem; opacity: .4; }
+  .empty-state p { font-size: .85rem; line-height: 1.6; }
+
+  /* ── PROGRESS BAR ── */
+  .progress-bar {
+    height: 2px;
+    background: var(--border);
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    transition: width .3s ease;
+    border-radius: 999px;
+  }
+  .progress-fill.indeterminate {
+    width: 40%;
+    animation: slide 1.2s ease-in-out infinite;
+  }
+  @keyframes slide {
+    0%   { transform: translateX(-100%); }
+    100% { transform: translateX(350%); }
+  }
+
+  /* ── FOOTER ── */
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 10px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--surface);
+    font-size: .7rem;
+    color: var(--muted);
+    font-family: var(--font-mono);
+  }
+
+  /* ── TOAST ── */
+  #toast {
+    position: fixed;
+    bottom: 24px; right: 24px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 12px 20px;
+    border-radius: var(--radius);
+    font-family: var(--font-mono);
+    font-size: .8rem;
+    box-shadow: 0 8px 32px rgba(0,0,0,.5);
+    transform: translateY(80px);
+    opacity: 0;
+    transition: all .3s cubic-bezier(.34,1.56,.64,1);
+    z-index: 999;
+    max-width: 320px;
+  }
+  #toast.show { transform: translateY(0); opacity: 1; }
+  #toast.error { border-color: var(--danger); color: var(--danger); }
+  #toast.success { border-color: var(--accent); color: var(--accent); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo-mark">📋</div>
+  <div class="header-text">
+    <h1>Diário Oficial dos Municípios Mineiros</h1>
+    <span>AMM-MG · Prefeitura de Divinópolis · diariomunicipal.com.br</span>
+  </div>
+  <div class="badge">BUSCADOR v2.0</div>
+</header>
+
+<main>
+  <!-- SIDEBAR -->
+  <aside>
+    <div>
+      <div class="section-label">Palavras-chave / Nomes</div>
+      <textarea id="txtPalavras" placeholder="Ana Gabriela Alves&#10;João da Silva&#10;..."></textarea>
+      <div style="font-size:.7rem;color:var(--muted);margin-top:6px;font-family:var(--font-mono);">
+        Um nome por linha
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Período</div>
+      <div class="date-row">
+        <div>
+          <label>Data início</label>
+          <input type="text" id="dtInicio" placeholder="DD/MM/AAAA" maxlength="10">
+        </div>
+        <div>
+          <label>Data fim</label>
+          <input type="text" id="dtFim" placeholder="DD/MM/AAAA" maxlength="10">
+        </div>
+      </div>
+    </div>
+
+    <button class="btn-buscar" id="btnBuscar" onclick="iniciarBusca()">
+      <span id="btnIcon">🔍</span>
+      <span id="btnText">Buscar</span>
+    </button>
+
+    <div class="status-bar" id="statusBar">
+      <div class="spinner" id="spinner"></div>
+      <span id="statusMsg">Aguardando busca...</span>
+    </div>
+  </aside>
+
+  <!-- RESULTS -->
+  <section class="results">
+    <div class="results-header">
+      <h2>Resultados</h2>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <span class="count-badge" id="countBadge">0 registros</span>
+        <button class="btn-limpar" onclick="limpar()">✕ Limpar</button>
+      </div>
+    </div>
+
+    <div class="progress-bar">
+      <div class="progress-fill" id="progressFill"></div>
+    </div>
+
+    <div class="table-wrap" id="tableWrap">
+      <div class="empty-state" id="emptyState">
+        <div class="icon">🗞️</div>
+        <p>Nenhum resultado ainda.<br>Informe os nomes e clique em <strong>Buscar</strong>.</p>
+      </div>
+      <table id="tblResultados" style="display:none;">
+        <thead>
+          <tr>
+            <th>Busca</th>
+            <th>Título da Matéria</th>
+            <th>Código</th>
+            <th style="width:90px;">Ação</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="footerInfo">Sistema local · Porta 57312</span>
+  <span>Duplo-clique na linha para abrir a matéria</span>
+</footer>
+
+<div id="toast"></div>
+
+<script>
+  const hoje = () => {
+    const d = new Date();
+    return [d.getDate(), d.getMonth()+1, d.getFullYear()]
+      .map(n => String(n).padStart(2,'0')).join('/');
+  };
+
+  // Preenche datas padrão com hoje
+  document.getElementById('dtInicio').value = hoje();
+  document.getElementById('dtFim').value    = hoje();
+
+  // Máscara automática de data
+  ['dtInicio','dtFim'].forEach(id => {
+    document.getElementById(id).addEventListener('input', function(e) {
+      let v = e.target.value.replace(/\D/g,'');
+      if (v.length >= 3) v = v.slice(0,2)+'/'+v.slice(2);
+      if (v.length >= 6) v = v.slice(0,5)+'/'+v.slice(5,9);
+      e.target.value = v;
+    });
+  });
+
+  let buscando = false;
+  let totalResultados = 0;
+
+  function setStatus(msg, loading=false) {
+    document.getElementById('statusMsg').textContent = msg;
+    document.getElementById('spinner').classList.toggle('active', loading);
+  }
+
+  function setProgress(indeterminate) {
+    const el = document.getElementById('progressFill');
+    if (indeterminate) {
+      el.classList.add('indeterminate');
+      el.style.width = '';
+    } else {
+      el.classList.remove('indeterminate');
+      el.style.width = '0%';
+    }
+  }
+
+  function toast(msg, tipo='') {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.className = 'show ' + tipo;
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.className = '', 3500);
+  }
+
+  function addRow(item) {
+    document.getElementById('emptyState').style.display = 'none';
+    document.getElementById('tblResultados').style.display = '';
+
+    const tr = document.createElement('tr');
+    tr.title = 'Duplo-clique para abrir';
+    tr.ondblclick = () => window.open(item.link, '_blank');
+
+    tr.innerHTML = `
+      <td><span class="tag-busca">${esc(item.busca)}</span></td>
+      <td class="td-titulo"><span>${esc(item.titulo)}</span></td>
+      <td><span class="tag-codigo">${esc(item.codigo)}</span></td>
+      <td>
+        <button class="btn-abrir" onclick="window.open('${esc(item.link)}','_blank')">
+          ↗ Abrir
+        </button>
+      </td>
+    `;
+    document.getElementById('tbody').appendChild(tr);
+    totalResultados++;
+    document.getElementById('countBadge').textContent =
+      totalResultados + (totalResultados === 1 ? ' registro' : ' registros');
+  }
+
+  function esc(s) {
+    return String(s)
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;')
+      .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  function limpar() {
+    document.getElementById('tbody').innerHTML = '';
+    document.getElementById('tblResultados').style.display = 'none';
+    document.getElementById('emptyState').style.display = '';
+    totalResultados = 0;
+    document.getElementById('countBadge').textContent = '0 registros';
+    setStatus('Aguardando busca...');
+    setProgress(false);
+  }
+
+  async function iniciarBusca() {
+    if (buscando) return;
+
+    const palavrasRaw = document.getElementById('txtPalavras').value.trim();
+    if (!palavrasRaw) { toast('Informe ao menos um nome.','error'); return; }
+
+    const palavras = palavrasRaw.split('\n').map(p => p.trim()).filter(Boolean);
+    const dtIni   = document.getElementById('dtInicio').value.trim();
+    const dtFim   = document.getElementById('dtFim').value.trim();
+
+    // Valida datas
+    const reData = /^\d{2}\/\d{2}\/\d{4}$/;
+    if (dtIni && !reData.test(dtIni)) { toast('Data início inválida.','error'); return; }
+    if (dtFim && !reData.test(dtFim)) { toast('Data fim inválida.','error'); return; }
+
+    buscando = true;
+    limpar();
+    document.getElementById('btnBuscar').disabled = true;
+    document.getElementById('btnIcon').textContent = '⏳';
+    document.getElementById('btnText').textContent = 'Buscando...';
+    setProgress(true);
+    setStatus('Conectando ao portal...', true);
+
+    try {
+      const resp = await fetch('/api/buscar', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ palavras, data_inicio: dtIni, data_fim: dtFim })
+      });
+
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+      // Lê stream linha a linha (Server-Sent style via JSON lines)
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.type === 'status')  setStatus(msg.text, true);
+            if (msg.type === 'result')  addRow(msg.data);
+            if (msg.type === 'done')    setStatus(msg.text, false);
+            if (msg.type === 'error')   { setStatus('❌ ' + msg.text, false); toast(msg.text,'error'); }
+          } catch {}
+        }
+      }
+
+      setProgress(false);
+      if (totalResultados === 0) {
+        toast('Nenhuma publicação encontrada.', '');
+        setStatus('Nenhum resultado encontrado.');
+      } else {
+        toast(`${totalResultados} resultado(s) encontrado(s)!`, 'success');
+      }
+
+    } catch(e) {
+      setStatus('❌ Erro: ' + e.message, false);
+      setProgress(false);
+      toast('Erro ao conectar: ' + e.message, 'error');
+    } finally {
+      buscando = false;
+      document.getElementById('btnBuscar').disabled = false;
+      document.getElementById('btnIcon').textContent = '🔍';
+      document.getElementById('btnText').textContent = 'Buscar';
+    }
+  }
+
+  // Enter para buscar (Ctrl+Enter no textarea)
+  document.getElementById('txtPalavras').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); iniciarBusca(); }
+  });
+</script>
+</body>
+</html>"""
+
+# ─────────────────────────────────────────────────────────────
+#  Servidor HTTP
+# ─────────────────────────────────────────────────────────────
+PORT = 57312
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass  # silencia logs
+
+    def do_GET(self):
+        if self.path == "/" or self.path == "/index.html":
+            body = HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        if self.path != "/api/buscar":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        body   = json.loads(self.rfile.read(length))
+
+        palavras    = body.get("palavras", [])
+        data_inicio = body.get("data_inicio", "")
+        data_fim    = body.get("data_fim", "")
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def emit(obj: dict):
+            line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+            try:
+                self.wfile.write(f"{len(line):x}\r\n".encode())
+                self.wfile.write(line)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+            except BrokenPipeError:
+                pass
+
+        if not DEPS_OK:
+            emit({"type": "error",
+                  "text": f"Instale as dependências: pip install requests beautifulsoup4 ({DEPS_ERR})"})
+            self._end_chunked()
+            return
+
+        try:
+            make_session()
+            emit({"type": "status", "text": "🔄 Obtendo token do portal..."})
+            token = get_token()
+            if not token:
+                emit({"type": "error", "text": "Não foi possível obter token. Verifique a conexão."})
+                self._end_chunked()
+                return
+
+            total = len(palavras)
+            for i, palavra in enumerate(palavras, 1):
+                emit({"type": "status",
+                      "text": f"🔎 Buscando ({i}/{total}): {palavra}"})
+                try:
+                    resultados = buscar_palavra(palavra, data_inicio, data_fim, token)
+                    for r in resultados:
+                        emit({"type": "result", "data": r})
+                except Exception as ex:
+                    emit({"type": "status",
+                          "text": f"⚠️ Erro em '{palavra}': {ex}"})
+                time.sleep(0.5)
+
+            emit({"type": "done", "text": f"✅ Busca concluída — {total} termo(s) processado(s)."})
+
+        except Exception as ex:
+            emit({"type": "error", "text": str(ex)})
+
+        self._end_chunked()
+
+    def _end_chunked(self):
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except Exception:
+            pass
+
+
+# ─────────────────────────────────────────────────────────────
+#  Ponto de entrada
+# ─────────────────────────────────────────────────────────────
+def find_free_port(preferred: int) -> int:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", preferred))
+            return preferred
+    except OSError:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+def main():
+    global PORT
+    PORT = find_free_port(PORT)
+    url  = f"http://127.0.0.1:{PORT}"
+
+    server = HTTPServer(("127.0.0.1", PORT), Handler)
+
+    def run():
+        server.serve_forever()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+
+    # Aguarda servidor subir
+    time.sleep(0.4)
+    webbrowser.open(url)
+
+    print(f"Diário Oficial — rodando em {url}")
+    print("Feche esta janela para encerrar.")
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        server.shutdown()
+
+if __name__ == "__main__":
+    main()
